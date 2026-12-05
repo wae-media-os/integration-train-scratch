@@ -1,0 +1,53 @@
+name: live-tests
+# Runs the integration-train live GitHub tests against THIS scratch repository only (synthetic content).
+# Trigger: push to a branch named run/* . Results are pushed to results/<run id> by the integrator App.
+on:
+  push:
+    branches: ["run/**"]
+permissions:
+  contents: write      # GITHUB_TOKEN = the "other" identity: may push ordinary branches, is NOT in the writers bypass list
+  statuses: write      # lets the "other" identity try to forge the required status
+  pull-requests: read
+concurrency: { group: live-tests, cancel-in-progress: false }
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - id: integrator
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: "6078504"
+          private-key: ${{ secrets.INTEGRATOR_APP_PRIVATE_KEY }}
+      - id: verifier
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: "6078496"
+          private-key: ${{ secrets.VERIFIER_APP_PRIVATE_KEY }}
+      - name: run live tests
+        env:
+          GH_TOKEN: ${{ steps.integrator.outputs.token }}
+          GH_VERIFIER_TOKEN: ${{ steps.verifier.outputs.token }}
+          GH_VERIFIER_APP_ID: "6078496"
+          GH_OTHER_TOKEN: ${{ github.token }}
+        run: python3 tests/live_tests.py ${{ github.repository }} --rulesets-preset --members 5
+      - name: publish results
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.integrator.outputs.token }}
+        run: |
+          test -f live_results.json || echo '{"error":"no results file"}' > live_results.json
+          B="results/${{ github.run_id }}-${{ github.run_attempt }}"
+          python3 - "$B" <<'PY'
+          import base64, json, os, sys, urllib.request
+          b=sys.argv[1]; repo=os.environ["GITHUB_REPOSITORY"]; tok=os.environ["GH_TOKEN"]
+          def call(m,p,body=None):
+              r=urllib.request.Request("https://api.github.com"+p,data=json.dumps(body).encode() if body else None,method=m,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json"})
+              return json.load(urllib.request.urlopen(r))
+          sha=os.environ["GITHUB_SHA"]
+          call("POST",f"/repos/{repo}/git/refs",{"ref":"refs/heads/"+b,"sha":sha})
+          call("PUT",f"/repos/{repo}/contents/live_results.json",{"message":"live results","branch":b,"content":base64.b64encode(open("live_results.json","rb").read()).decode()})
+          print("published", b)
+          PY
