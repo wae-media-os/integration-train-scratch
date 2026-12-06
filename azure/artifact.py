@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Exact-SHA source artifact: signed, encrypted delivery to an external verification plane.
+
+pack   (trusted side, where the repository is readable):
+    artifact.py pack <repo> <40-hex sha> <recipient_pub_b64> <signing_key.pem> <outdir> [--ttl-min 240]
+    -> outdir/artifact.ct  (AES-256-GCM ciphertext of the xz-compressed `git archive` of exactly <sha>)
+       outdir/manifest.json, outdir/manifest.sig (Ed25519 over the canonical manifest bytes)
+unpack (trusted receiver, before any candidate code runs; the recipient private key never leaves the receiver):
+    artifact.py unpack <indir> <expected sha> <signer_pub_b64> <recipient_key.pem> <dest_dir>
+    Refuses: bad signature, other signer, expired or future manifest, other sha, ciphertext hash mismatch, AEAD failure
+    (manifest is the AAD, so any manifest change breaks decryption too), compressed/tar hash mismatch, tar commit id != sha,
+    absolute or '..' paths, links pointing outside the tree, device files. Exit code 0 only when every check passed.
+keygen-recipient <out.pem>  /  keygen-signer <out.pem>   print only the PUBLIC key (base64, raw 32 bytes).
+Standard library + `cryptography`. No credential is embedded in the artifact; the receiver needs none to verify it."""
+import base64, hashlib, io, json, lzma, os, subprocess, sys, tarfile, time
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+V = "wae-train-artifact/1"
+b64 = lambda b: base64.b64encode(b).decode()
+ub64 = lambda s: base64.b64decode(s, validate=True)
+sha256 = lambda b: hashlib.sha256(b).hexdigest()
+canon = lambda m: json.dumps(m, sort_keys=True, separators=(",", ":")).encode()
+RAW = dict(encoding=serialization.Encoding.Raw, format=serialization.PublicFormat.Raw)
+
+class Refused(Exception): pass
+
+def _pem_priv(k):
+    return k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+def _load_priv(path):
+    return serialization.load_pem_private_key(open(path, "rb").read(), None)
+def keygen(kind, out):
+    k = X25519PrivateKey.generate() if kind == "recipient" else Ed25519PrivateKey.generate()
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f: f.write(_pem_priv(k))
+    return b64(k.public_key().public_bytes(**RAW))
+
+def _kdf(shared, eph_pub, rcp_pub):
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph_pub + rcp_pub, info=V.encode()).derive(shared)
+
+def pack(repo, sha, rcp_pub_b64, signing_key, outdir, ttl_min=240, now=None):
+    if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha): raise Refused("sha must be 40 lowercase hex")
+    kind = subprocess.run(["git", "-C", repo, "cat-file", "-t", sha], capture_output=True, text=True).stdout.strip()
+    if kind != "commit": raise Refused(f"{sha} is not a commit in {repo}")
+    tree = subprocess.run(["git", "-C", repo, "rev-parse", f"{sha}^{{tree}}"], capture_output=True, text=True, check=True).stdout.strip()
+    tar = subprocess.run(["git", "-C", repo, "archive", "--format=tar", sha], capture_output=True, check=True).stdout
+    xz = lzma.compress(tar, preset=9 | lzma.PRESET_EXTREME)
+    rcp_pub = ub64(rcp_pub_b64); eph = X25519PrivateKey.generate(); eph_pub = eph.public_key().public_bytes(**RAW)
+    key = _kdf(eph.exchange(X25519PublicKey.from_public_bytes(rcp_pub)), eph_pub, rcp_pub); nonce = os.urandom(12)
+    signer = _load_priv(signing_key); now = int(now or time.time())
+    m = dict(v=V, sha=sha, tree=tree, tar_sha256=sha256(tar), tar_bytes=len(tar), xz_sha256=sha256(xz), xz_bytes=len(xz),
+             recipient=b64(rcp_pub), eph=b64(eph_pub), nonce=b64(nonce), signer=b64(signer.public_key().public_bytes(**RAW)),
+             created=now, expires=now + 60 * int(ttl_min))
+    ct = AESGCM(key).encrypt(nonce, xz, canon(m))           # manifest (without ct hash) is the AAD
+    m2 = dict(m, ct_sha256=sha256(ct), ct_bytes=len(ct))
+    os.makedirs(outdir, exist_ok=True)
+    open(os.path.join(outdir, "artifact.ct"), "wb").write(ct)
+    open(os.path.join(outdir, "manifest.json"), "wb").write(canon(m2))
+    open(os.path.join(outdir, "manifest.sig"), "w").write(b64(signer.sign(canon(m2))))
+    return m2
+
+def _safe_members(tf, dest):
+    root = os.path.realpath(dest)
+    for ti in tf.getmembers():
+        p = os.path.realpath(os.path.join(root, ti.name))
+        if ti.name.startswith("/") or ".." in ti.name.split("/") or not (p == root or p.startswith(root + os.sep)):
+            raise Refused(f"unsafe path in archive: {ti.name!r}")
+        if ti.isdev() or ti.isfifo(): raise Refused(f"device/fifo in archive: {ti.name!r}")
+        if ti.issym() or ti.islnk():
+            t = os.path.realpath(os.path.join(os.path.dirname(p), ti.linkname)) if ti.issym() else os.path.realpath(os.path.join(root, ti.linkname))
+            if not (t == root or t.startswith(root + os.sep)): raise Refused(f"link escapes tree: {ti.name!r} -> {ti.linkname!r}")
+    return tf.getmembers()
+
+def unpack(indir, expected_sha, signer_pub_b64, recipient_key, dest, now=None):
+    raw = open(os.path.join(indir, "manifest.json"), "rb").read(); m = json.loads(raw)
+    if canon(m) != raw: raise Refused("manifest is not in canonical form")
+    try: Ed25519PublicKey.from_public_bytes(ub64(signer_pub_b64)).verify(ub64(open(os.path.join(indir, "manifest.sig")).read().strip()), raw)
+    except Exception: raise Refused("bad signature or wrong signer")
+    if m.get("v") != V: raise Refused("unknown artifact version")
+    if m.get("signer") != signer_pub_b64: raise Refused("manifest names another signer")
+    now = int(now or time.time())
+    if not (m["created"] - 300 <= now <= m["expires"]): raise Refused("manifest expired or not yet valid")
+    if m["sha"] != expected_sha: raise Refused(f"artifact is for {m['sha']}, expected {expected_sha}")
+    rk = _load_priv(recipient_key); rcp_pub = rk.public_key().public_bytes(**RAW)
+    if m["recipient"] != b64(rcp_pub): raise Refused("artifact is encrypted to another recipient")
+    ct = open(os.path.join(indir, "artifact.ct"), "rb").read()
+    if sha256(ct) != m["ct_sha256"] or len(ct) != m["ct_bytes"]: raise Refused("ciphertext hash mismatch")
+    aad = canon({k: v for k, v in m.items() if k not in ("ct_sha256", "ct_bytes")})
+    key = _kdf(rk.exchange(X25519PublicKey.from_public_bytes(ub64(m["eph"]))), ub64(m["eph"]), rcp_pub)
+    try: xz = AESGCM(key).decrypt(ub64(m["nonce"]), ct, aad)
+    except Exception: raise Refused("decryption failed (tampered ciphertext or manifest)")
+    if sha256(xz) != m["xz_sha256"]: raise Refused("compressed hash mismatch")
+    tar = lzma.decompress(xz)
+    if sha256(tar) != m["tar_sha256"] or len(tar) != m["tar_bytes"]: raise Refused("tar hash mismatch")
+    cid = subprocess.run(["git", "get-tar-commit-id"], input=tar, capture_output=True).stdout.decode().strip()
+    if cid != expected_sha: raise Refused(f"tar commit id {cid!r} != {expected_sha}")
+    os.makedirs(dest, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(tar)) as tf:
+        members = _safe_members(tf, dest)
+        tf.extractall(dest, members=members, filter="data" if hasattr(tarfile, "data_filter") else None)
+    return m
+
+def main(a):
+    try:
+        if a[0] in ("keygen-recipient", "keygen-signer"): print(keygen(a[0].split("-")[1], a[1])); return 0
+        if a[0] == "pack":
+            ttl = int(a[a.index("--ttl-min") + 1]) if "--ttl-min" in a else 240
+            m = pack(a[1], a[2], a[3], a[4], a[5], ttl); print(json.dumps({k: m[k] for k in ("sha", "tree", "xz_bytes", "ct_bytes", "ct_sha256", "expires")})); return 0
+        if a[0] == "unpack":
+            m = unpack(a[1], a[2], a[3], a[4], a[5]); print(json.dumps({"verified": True, "sha": m["sha"], "tree": m["tree"]})); return 0
+    except Refused as e:
+        print(json.dumps({"verified": False, "refused": str(e)})); return 3
+    print(__doc__); return 2
+
+if __name__ == "__main__": sys.exit(main(sys.argv[1:]))
