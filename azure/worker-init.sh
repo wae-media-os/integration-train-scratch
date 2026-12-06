@@ -6,6 +6,7 @@
 set -eux
 SA=__SA__; SHA=__SHA__; CID=__CLIENT_ID__; SLOTS=__SLOTS__; MAXIMG=6
 apt-get update -q && apt-get install -yq docker.io zstd jq curl
+systemctl start docker; for ip in 169.254.169.254 168.63.129.16; do iptables -I DOCKER-USER -d $ip -j DROP; done   # defense in depth (shards also run --network none)
 curl -sL https://aka.ms/downloadazcopy-v10-linux | tar xz -C /tmp && cp /tmp/azcopy_linux_amd64_*/azcopy /usr/local/bin/
 T0=$(date +%s.%N)
 if [ "$SHA" = "synthetic" ]; then docker pull -q node:22-bookworm >/dev/null; docker tag node:22-bookworm wae-warm:synthetic
@@ -56,8 +57,13 @@ while true; do
   FAIL=\$(grep -oE 'failed: [^ ]+' /tmp/out.\$SLOT.log | head -3 | tr '\n' ' ')
   R="{\"job\":\"\$JOB\",\"sha\":\"\$SHA\",\"shard\":\"\$SH\",\"host\":\"\$HOST\",\"slot\":\$SLOT,\"enq\":\$ENQ,\"start\":\$S,\"end\":\$E,\"rc\":\$RC,\"steps\":\"\$STEPS\",\"credenv\":\"\$CRED\",\"fail\":\"\$FAIL\"}"
   T=\$(tok)
-  curl -s -X PUT -H "Authorization: Bearer \$T" -H "x-ms-version: 2021-08-06" -H "x-ms-blob-type: BlockBlob" -H "Content-Type: application/json" \
-    --data "\$R" "https://\$SA.blob.core.windows.net/results/\$JOB/\${SH/\//of}.json" >/dev/null
+  # durable, conditional create BEFORE the ACK: 201 = stored; 409 = an earlier delivery already stored it (duplicate, recorded);
+  # anything else = keep the message (it becomes visible again and is retried)
+  PC=\$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer \$T" -H "x-ms-version: 2021-08-06" -H "x-ms-blob-type: BlockBlob" -H "If-None-Match: *" \
+    -H "Content-Type: application/json" --data "\$R" "https://\$SA.blob.core.windows.net/results/\$JOB/\${SH/\//of}.json")
+  if [ "\$PC" = 409 ]; then curl -s -o /dev/null -X PUT -H "Authorization: Bearer \$T" -H "x-ms-version: 2021-08-06" -H "x-ms-blob-type: BlockBlob" -H "Content-Type: application/json" \
+    --data "\$R" "https://\$SA.blob.core.windows.net/results/_dup/\$JOB.\${SH/\//of}.\$HOST.\$SLOT.\$(date +%s%N).json"; fi
+  if [ "\$PC" != 201 ] && [ "\$PC" != 409 ]; then sleep 5; continue; fi
   curl -s -X DELETE -H "Authorization: Bearer \$T" -H "x-ms-version: 2021-08-06" "\$Q/\$MID?popreceipt=\$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "\$POP")" >/dev/null
 done
 EOS

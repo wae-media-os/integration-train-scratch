@@ -11,6 +11,8 @@ env = dict(t.split('=', 1) for l in open(os.path.expanduser('~/wae-train.env')) 
 d = os.path.expanduser('~/wae-results'); os.makedirs(d, exist_ok=True)
 subprocess.run(['az', 'storage', 'blob', 'download-batch', '--account-name', env['SA'], '--auth-mode', 'login', '-s', 'results', '-d', d,
                 '--pattern', 'rate*', '--overwrite', '-o', 'none', '--only-show-errors'], check=True)
+subprocess.run(['az', 'storage', 'blob', 'download-batch', '--account-name', env['SA'], '--auth-mode', 'login', '-s', 'results', '-d', d,
+                '--pattern', '_dup/rate*', '--overwrite', '-o', 'none', '--only-show-errors'], check=False)
 args = sys.argv[1:]; slots = int(args[0]); ramp = float(args[1]); phases = [(int(a.split(':')[0]), float(a.split(':')[1])) for a in args[2:] if ':' in a and not a.startswith('--')]
 kv = {args[i][2:]: args[i + 1] for i in range(len(args)) if args[i].startswith('--')}
 q = lambda xs, p: round(sorted(xs)[min(len(xs) - 1, int(p * len(xs)))], 1) if xs else None
@@ -23,7 +25,8 @@ for r in rows: jobs[r['job']].append(r)
 malformed = sum(1 for r in rows if r.get('malformed') or r.get('credenv', '') == '' or r.get('rc') is None)
 enq0 = min(r['enq'] for r in rows if 'enq' in r)
 out = {'note': 'verification-plane throughput (full-tier candidate validations), not end-to-end governed merge throughput',
-       'duplicate_deliveries': 'not detectable from result blobs (same name overwrites); see worker logs', 'malformed_or_blank_evidence': malformed, 'phases': []}
+       'duplicate_deliveries_recorded': len(glob.glob(d + '/_dup/rate*')),
+       'duplicate_note': 'recorded only by workers started after the conditional-create change; earlier pools overwrote silently', 'malformed_or_blank_evidence': malformed, 'phases': []}
 t_phase = 0.0
 for R, M in phases:
     js = sorted((j for j in jobs if j.startswith(f'rate{R}-')), key=lambda j: int(j.split('-')[1]))

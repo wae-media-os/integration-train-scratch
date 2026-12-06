@@ -11,8 +11,14 @@ rm -rf $W/in/* && azcopy copy "https://$SA.blob.core.windows.net/art/in/$SHA/*" 
 cat $(ls $W/in/artifact.ct.part* | sort) > $W/in/artifact.ct && rm -f $W/in/artifact.ct.part*
 rm -rf $W/src && python3 /opt/wae/artifact.py unpack $W/in $SHA "$SPUB" $W/recipient.pem $W/src
 docker rm -f prep >/dev/null 2>&1 || true
+for ip in 169.254.169.254 168.63.129.16; do iptables -C DOCKER-USER -d $ip -j DROP 2>/dev/null || iptables -I DOCKER-USER -d $ip -j DROP; done
 docker run -d --name prep -v $W/src:/src:ro node:22-bookworm sleep 7200 >/dev/null
-docker exec prep sh -c 'mkdir -p /work && cp -a /src/. /work/ && cd /work && npm ci --no-audit --no-fund >/tmp/npmci.log 2>&1; echo npm_ci_exit=$?'
+# containers must never reach the metadata/wireserver endpoints (managed identity tokens): drop at the DOCKER-USER chain
+for ip in 169.254.169.254 168.63.129.16; do iptables -C DOCKER-USER -d $ip -j DROP 2>/dev/null || iptables -I DOCKER-USER -d $ip -j DROP; done
+if ! docker exec prep sh -c 'mkdir -p /work && cp -a /src/. /work/ && cd /work && npm ci --no-audit --no-fund >/tmp/npmci.log 2>&1'; then
+  echo "npm ci FAILED: no warm image is published"; docker exec prep tail -20 /tmp/npmci.log; docker rm -f prep >/dev/null; exit 4    # fail closed
+fi
+echo npm_ci_exit=0
 docker commit prep wae-warm:$SHA >/dev/null && docker rm -f prep >/dev/null
 docker save wae-warm:$SHA | zstd -T0 -3 -q > $W/warm.tar.zst
 azcopy copy $W/warm.tar.zst "https://$SA.blob.core.windows.net/art/warm-$SHA.tar.zst" --log-level ERROR >/dev/null
