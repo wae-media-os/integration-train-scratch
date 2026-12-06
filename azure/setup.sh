@@ -9,10 +9,10 @@ SUB=$(az account show --query id -o tsv); ME=$(az ad signed-in-user show --query
 SA=waetrain$(echo -n "$SUB$RG" | sha1sum | cut -c1-10)
 DEADLINE=$(date -u -d '+6 hours' +%Y-%m-%dT%H:%MZ)
 az group create -n $RG -l $LOC --tags purpose=integration-train-experiment expires=$DEADLINE -o none
-az consumption budget create-with-rg --budget-name wae-train-500 -g $RG --amount 500 --category cost --time-grain monthly \
-  --start-date $(date -u +%Y-%m-01) --end-date $(date -u -d '+1 month' +%Y-%m-28) \
-  --notifications "{\"a10\":{\"enabled\":true,\"operator\":\"GreaterThan\",\"threshold\":10,\"contactEmails\":[\"$MAIL\"]},\"a50\":{\"enabled\":true,\"operator\":\"GreaterThan\",\"threshold\":50,\"contactEmails\":[\"$MAIL\"]},\"a90\":{\"enabled\":true,\"operator\":\"GreaterThan\",\"threshold\":90,\"contactEmails\":[\"$MAIL\"]}}" -o none \
-  || echo "WARN budget create failed (alerts only; hard limits are quota + dead-man switch)"
+N='"enabled":true,"operator":"GreaterThan","contactEmails":["'$MAIL'"]'
+az rest --method put --url "/subscriptions/$SUB/resourceGroups/$RG/providers/Microsoft.Consumption/budgets/wae-train-500?api-version=2023-05-01" \
+  --body '{"properties":{"category":"Cost","amount":500,"timeGrain":"Monthly","timePeriod":{"startDate":"'$(date -u +%Y-%m-01)'T00:00:00Z","endDate":"'$(date -u -d '+3 month' +%Y-%m-01)'T00:00:00Z"},"notifications":{"a10":{'$N',"threshold":10},"a50":{'$N',"threshold":50},"a90":{'$N',"threshold":90},"f100":{'$N',"threshold":100,"thresholdType":"Forecasted"}}}}' \
+  --query properties.amount -o tsv
 az storage account create -n $SA -g $RG -l $LOC --sku Standard_LRS --kind StorageV2 --min-tls-version TLS1_2 --allow-blob-public-access false --allow-shared-key-access false -o none
 SAID=$(az storage account show -n $SA -g $RG --query id -o tsv)
 az role assignment create --assignee-object-id $ME --assignee-principal-type User --role "Storage Blob Data Contributor" --scope $SAID -o none
