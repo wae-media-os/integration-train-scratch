@@ -32,7 +32,7 @@ while true; do
     node -e 'const n=env=>Object.keys(process.env).filter(k=>/token|secret|key|password/i.test(k)).length; console.log("CREDENV="+n());const {Worker}=require("worker_threads");const d=+process.argv[1]*1000;const code="const e=Date.now()+"+d+";let x=0;while(Date.now()<e){x+=Math.sqrt(x+1)}";for(let i=0;i<2;i++)new Worker(code,{eval:true});setTimeout(()=>{console.log("all 1 steps passed");process.exit(0)},d+200)' \$DUR > /tmp/out.\$SLOT.log 2>&1
   else
   docker run --rm --network none --cpus 2 --memory 7g --env-file /dev/null -e WAE_TEST_CHAIN_SHARD=\$SH -e WAE_TEST_CHAIN_CONCURRENCY=\$CONC -w /work wae-warm:\$SHA \
-    sh -c 'n=\$(env | grep -ciE "token|secret|key|password"); echo CREDENV=\$n; sed -i "s/export const MAX_SHARDS = 8;/export const MAX_SHARDS = 16;/" api/scripts/run-test-chain-pool.mjs && npm test' > /tmp/out.\$SLOT.log 2>&1
+    sh -c 'n=\$(env | grep -ciE "token|secret|key|password"); echo CREDENV=\$n; case "\$WAE_TEST_CHAIN_SHARD" in */9|*/1[0-6]) sed -i "s/export const MAX_SHARDS = 8;/export const MAX_SHARDS = 16;/" api/scripts/run-test-chain-pool.mjs;; esac; npm test' > /tmp/out.\$SLOT.log 2>&1
   fi
   RC=\$?; E=\$(date +%s.%N)
   STEPS=\$(grep -oE 'all [0-9]+ steps passed' /tmp/out.\$SLOT.log | grep -oE '[0-9]+'); CRED=\$(grep -oE 'CREDENV=[0-9]+' /tmp/out.\$SLOT.log | head -1 | cut -d= -f2)
