@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cloud Shell: download results and summarize (no secrets: results hold timings, exit codes and counts only)."""
 import json, glob, os, statistics, subprocess, sys, collections
-env = dict(l.strip().split('=', 1) for l in open(os.path.expanduser('~/wae-train.env')) if '=' in l)
+env = dict(t.split('=', 1) for l in open(os.path.expanduser('~/wae-train.env')) for t in l.split() if '=' in t)
 d = os.path.expanduser('~/wae-results'); os.makedirs(d, exist_ok=True)
 subprocess.run(['az', 'storage', 'blob', 'download-batch', '--account-name', env['SA'], '--auth-mode', 'login', '-s', 'results', '-d', d, '--overwrite', '-o', 'none'], check=True)
 ready = [json.load(open(f)) for f in glob.glob(d + '/_ready/*.json')]
