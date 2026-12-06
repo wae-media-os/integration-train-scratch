@@ -17,4 +17,5 @@ class H(http.server.BaseHTTPRequestHandler):
         data = self.rfile.read(n); open(os.path.join(UP, m.group(1)), "wb").write(data)
         self.send_response(201); self.end_headers(); print("saved", m.group(1), len(data), flush=True)
     def log_message(self, *a): pass
-http.server.ThreadingHTTPServer(("127.0.0.1", 8080), H).serve_forever()
+import sys
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 8080), H).serve_forever()
