@@ -6,9 +6,12 @@ SA=__SA__; SHA=__SHA__; CID=__CLIENT_ID__; SLOTS=__SLOTS__
 apt-get update -q && apt-get install -yq docker.io zstd jq curl
 curl -sL https://aka.ms/downloadazcopy-v10-linux | tar xz -C /tmp && cp /tmp/azcopy_linux_amd64_*/azcopy /usr/local/bin/
 T0=$(date +%s.%N)
+if [ "$SHA" = "synthetic" ]; then docker pull -q node:22-bookworm >/dev/null; docker tag node:22-bookworm wae-warm:synthetic
+else
 azcopy login --identity --identity-client-id $CID >/dev/null
 azcopy copy "https://$SA.blob.core.windows.net/art/warm-$SHA.tar.zst" /tmp/warm.tar.zst --log-level ERROR >/dev/null
 zstd -dc /tmp/warm.tar.zst | docker load -q && rm -f /tmp/warm.tar.zst
+fi
 READY=$(date +%s.%N); HOST=$(hostname)
 cat > /usr/local/bin/wae-worker.sh <<EOS
 #!/bin/bash
@@ -22,9 +25,15 @@ while true; do
   BODY=\$(echo "\$X" | sed -n 's:.*<MessageText>\(.*\)</MessageText>.*:\1:p' | base64 -d 2>/dev/null)
   if [ -z "\$MID" ]; then sleep 5; continue; fi
   JOB=\$(echo "\$BODY" | jq -r .job); SH=\$(echo "\$BODY" | jq -r .shard); ENQ=\$(echo "\$BODY" | jq -r .enq); CONC=\$(echo "\$BODY" | jq -r '.conc // 2')
+  DUR=\$(echo "\$BODY" | jq -r '.dur // 0')
   S=\$(date +%s.%N)
+  if [ "\$SHA" = "synthetic" ]; then
+  docker run --rm --network none --cpus 2 --memory 2g --env-file /dev/null wae-warm:synthetic \
+    node -e 'const n=env=>Object.keys(process.env).filter(k=>/token|secret|key|password/i.test(k)).length; console.log("CREDENV="+n());const {Worker}=require("worker_threads");const d=+process.argv[1]*1000;const code="const e=Date.now()+"+d+";let x=0;while(Date.now()<e){x+=Math.sqrt(x+1)}";for(let i=0;i<2;i++)new Worker(code,{eval:true});setTimeout(()=>{console.log("all 1 steps passed");process.exit(0)},d+200)' \$DUR > /tmp/out.\$SLOT.log 2>&1
+  else
   docker run --rm --network none --cpus 2 --memory 7g --env-file /dev/null -e WAE_TEST_CHAIN_SHARD=\$SH -e WAE_TEST_CHAIN_CONCURRENCY=\$CONC -w /work wae-warm:\$SHA \
     sh -c 'n=\$(env | grep -ciE "token|secret|key|password"); echo CREDENV=\$n; sed -i "s/export const MAX_SHARDS = 8;/export const MAX_SHARDS = 16;/" api/scripts/run-test-chain-pool.mjs && npm test' > /tmp/out.\$SLOT.log 2>&1
+  fi
   RC=\$?; E=\$(date +%s.%N)
   STEPS=\$(grep -oE 'all [0-9]+ steps passed' /tmp/out.\$SLOT.log | grep -oE '[0-9]+'); CRED=\$(grep -oE 'CREDENV=[0-9]+' /tmp/out.\$SLOT.log | head -1 | cut -d= -f2)
   FAIL=\$(grep -oE 'failed: [^ ]+' /tmp/out.\$SLOT.log | head -3 | tr '\n' ' ')
