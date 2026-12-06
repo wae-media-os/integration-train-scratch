@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Cloud Shell: bounded 6 vs 16 shards x 2 vs 4 vCPU experiment (SHARD_VCPU_EXPERIMENT.md). Real code of one SHA.
-# Usage: JSHA=<40-hex> bash exp-shards.sh [waves=4] [per_wave=3]
+# Usage (builder VM, detached): SA=<acct> CID=<identity client id> JSHA=<40-hex> bash exp-shards.sh [waves=4] [per_wave=3]
+# Uses the VM's managed identity (IMDS) only; logs to /var/log/wae-exp.log.
 # Arms: A jobs2 6 shards conc 2 | B jobs4 6 shards conc 4 | C jobs2 16 shards conc 2 | D jobs4 16 shards conc 4.
 # Each wave admits <per_wave> candidates per arm and waits until every shard result exists (no queueing in latency).
 set -uo pipefail
-source ~/wae-train.env
+exec >> /var/log/wae-exp.log 2>&1
 W=${1:-4}; P=${2:-3}
-TOK() { az account get-access-token --resource https://storage.azure.com/ --query accessToken -o tsv; }
+TOK() { curl -s -H Metadata:true "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/&client_id=$CID" | python3 -c "import json,sys;print(json.load(sys.stdin)['access_token'])"; }
 put() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $T" -H "x-ms-version: 2021-08-06" -H "Content-Type: application/xml" \
   --data "<QueueMessage><MessageText>$(echo -n "$2" | base64 -w0)</MessageText></QueueMessage>" "https://$SA.queue.core.windows.net/$1/messages?messagettl=21600"; }
-count() { az storage blob list --account-name $SA --auth-mode login -c results --prefix "$1" --query 'length(@)' -o tsv 2>/dev/null; }
+count() { curl -s -H "Authorization: Bearer $(TOK)" -H "x-ms-version: 2021-08-06" "https://$SA.blob.core.windows.net/results?restype=container&comp=list&prefix=$1" | grep -o '<Name>' | wc -l; }
 run_pair() {   # $1 $2 = arm specs "name:queue:shards:conc"
   for w in $(seq 1 $W); do
     T=$(TOK); expect=0; prefixes=()
