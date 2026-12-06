@@ -10,5 +10,5 @@ cat > /usr/local/bin/deadman.sh <<EOS
 az login --identity --client-id $CID -o none && az group delete -n $RG --yes --no-wait
 EOS
 chmod +x /usr/local/bin/deadman.sh
-systemd-run --on-calendar="\$(date -u -d @$DEADLINE_EPOCH '+%Y-%m-%d %H:%M:%S') UTC" --unit wae-deadman /usr/local/bin/deadman.sh
+systemd-run --on-calendar="$(date -u -d @$DEADLINE_EPOCH "+%Y-%m-%d %H:%M:%S") UTC" --unit wae-deadman /usr/local/bin/deadman.sh
 sudo -u azureuser ssh-keygen -t ed25519 -N '' -C wae-train-builder-readonly -f /home/azureuser/.ssh/wae_deploy
