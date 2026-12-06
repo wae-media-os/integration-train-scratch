@@ -10,10 +10,11 @@ PAGE = b"""<!doctype html><title>upload</title><input id=f type=file multiple><b
 o.textContent+=x.name+' '+x.size+' '+st+'\\n'}}</script>"""
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        m = re.search(r"/c/(\d{1,9})/([A-Za-z0-9._-]{1,80})/([A-Za-z0-9_-]{1,8000})$", self.path)   # relay drops query strings
-        if m:                                       # the Web preview relay forwards GET reliably; bodies are not forwarded
+        m = re.search(r"/h/(\d{1,9})/([A-Za-z0-9._-]{1,80})$", self.path)   # relay: no bodies, no query, short paths
+        d = self.headers.get("X-D", "")
+        if m and re.fullmatch(r"[A-Za-z0-9_-]{1,16000}", d):   # data travels in a request header
             import base64
-            off, name = int(m.group(1)), m.group(2); data = base64.urlsafe_b64decode(m.group(3) + "=" * (-len(m.group(3)) % 4))
+            off, name = int(m.group(1)), m.group(2); data = base64.urlsafe_b64decode(d + "=" * (-len(d) % 4))
             p = os.path.join(UP, name)
             with LOCK:
                 if not os.path.exists(p): open(p, "wb").close()
