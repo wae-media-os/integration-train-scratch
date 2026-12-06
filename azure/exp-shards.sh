@@ -27,6 +27,6 @@ run_pair() {   # $1 $2 = arm specs "name:queue:shards:conc"
     echo "$(date -u +%T) wave $w done ($got/$expect)"
   done
 }
-run_pair A:jobs2:6:2 B:jobs4:6:4
-run_pair C:jobs2:16:2 D:jobs4:16:4
+if [ -n "${ARMS:-}" ]; then run_pair $ARMS   # e.g. ARMS="D:jobs4:16:4" for one arm only (exact-SHA confirmation wave)
+else run_pair A:jobs2:6:2 B:jobs4:6:4; run_pair C:jobs2:16:2 D:jobs4:16:4; fi
 echo "$(date -u +%T) experiment done"
