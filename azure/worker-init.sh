@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# cloud-init for a worker VM (VM scale set instance). Trusted step (network on): load the warm image from private blob
-# storage with the managed identity. Candidate step (network NONE, empty env): run one test-chain shard per queue message.
+# cloud-init for a REUSABLE worker VM (VM scale set instance). The VM is not bound to a commit: every queue message names
+# its exact SHA. Trusted step (network on): fetch that SHA's warm image (built by the receiver from the verified artifact)
+# from private blob storage with the managed identity, once per VM, cached (LRU, MAXIMG). Candidate step (network NONE,
+# empty env): run one test-chain shard of that SHA. __SHA__ only pre-warms one image at boot (optional).
 set -eux
-SA=__SA__; SHA=__SHA__; CID=__CLIENT_ID__; SLOTS=__SLOTS__
+SA=__SA__; SHA=__SHA__; CID=__CLIENT_ID__; SLOTS=__SLOTS__; MAXIMG=6
 apt-get update -q && apt-get install -yq docker.io zstd jq curl
 curl -sL https://aka.ms/downloadazcopy-v10-linux | tar xz -C /tmp && cp /tmp/azcopy_linux_amd64_*/azcopy /usr/local/bin/
 T0=$(date +%s.%N)
@@ -12,10 +14,21 @@ azcopy login --identity --identity-client-id $CID >/dev/null
 azcopy copy "https://$SA.blob.core.windows.net/art/warm-$SHA.tar.zst" /tmp/warm.tar.zst --log-level ERROR >/dev/null
 zstd -dc /tmp/warm.tar.zst | docker load -q && rm -f /tmp/warm.tar.zst
 fi
+mkdir -p /var/lib/wae-img; [ "$SHA" != synthetic ] && [ -n "$SHA" ] && touch /var/lib/wae-img/$SHA
 READY=$(date +%s.%N); HOST=$(hostname)
 cat > /usr/local/bin/wae-worker.sh <<EOS
 #!/bin/bash
-SA=$SA; SHA=$SHA; CID=$CID; HOST=$HOST; SLOT=\$1
+SA=$SA; CID=$CID; HOST=$HOST; SLOT=\$1; MAXIMG=$MAXIMG
+ensure() {   # load wae-warm:<sha> once per VM; one loader at a time; evict least-recently-used beyond MAXIMG
+  docker image inspect wae-warm:\$1 >/dev/null 2>&1 && { touch /var/lib/wae-img/\$1; return 0; }
+  ( flock 9
+    docker image inspect wae-warm:\$1 >/dev/null 2>&1 && exit 0
+    azcopy login --identity --identity-client-id \$CID >/dev/null && azcopy copy "https://\$SA.blob.core.windows.net/art/warm-\$1.tar.zst" /tmp/w-\$1.tar.zst --log-level ERROR >/dev/null \
+      && zstd -dc /tmp/w-\$1.tar.zst | docker load -q >/dev/null; rc=\$?; rm -f /tmp/w-\$1.tar.zst
+    [ \$rc = 0 ] && touch /var/lib/wae-img/\$1
+    for old in \$(ls -t /var/lib/wae-img | tail -n +\$((MAXIMG+1))); do docker rmi -f wae-warm:\$old >/dev/null 2>&1; rm -f /var/lib/wae-img/\$old; done
+    exit \$rc ) 9>/var/lib/wae-img/.lock
+}
 tok() { curl -s -H Metadata:true "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/&client_id=\$CID" | jq -r .access_token; }
 Q="https://\$SA.queue.core.windows.net/jobs/messages"
 while true; do
@@ -25,9 +38,12 @@ while true; do
   BODY=\$(echo "\$X" | sed -n 's:.*<MessageText>\(.*\)</MessageText>.*:\1:p' | base64 -d 2>/dev/null)
   if [ -z "\$MID" ]; then sleep 5; continue; fi
   JOB=\$(echo "\$BODY" | jq -r .job); SH=\$(echo "\$BODY" | jq -r .shard); ENQ=\$(echo "\$BODY" | jq -r .enq); CONC=\$(echo "\$BODY" | jq -r '.conc // 2')
-  DUR=\$(echo "\$BODY" | jq -r '.dur // 0')
+  DUR=\$(echo "\$BODY" | jq -r '.dur // 0'); SHA=\$(echo "\$BODY" | jq -r '.sha // "synthetic"')
+  if ! echo "\$SHA" | grep -qxE '[0-9a-f]{40}|synthetic' || ! echo "\$SH" | grep -qxE '[1-9][0-9]?/[1-9][0-9]?'; then SHA=invalid; fi
+  if [ "\$SHA" != synthetic ] && [ "\$SHA" != invalid ] && ! ensure \$SHA; then SHA=noimage; fi
   S=\$(date +%s.%N)
-  if [ "\$SHA" = "synthetic" ]; then
+  if [ "\$SHA" = invalid ] || [ "\$SHA" = noimage ]; then echo "refused: \$SHA" > /tmp/out.\$SLOT.log; false
+  elif [ "\$SHA" = "synthetic" ]; then
   docker run --rm --network none --cpus 2 --memory 2g --env-file /dev/null wae-warm:synthetic \
     node -e 'const n=env=>Object.keys(process.env).filter(k=>/token|secret|key|password/i.test(k)).length; console.log("CREDENV="+n());const {Worker}=require("worker_threads");const d=+process.argv[1]*1000;const code="const e=Date.now()+"+d+";let x=0;while(Date.now()<e){x+=Math.sqrt(x+1)}";for(let i=0;i<2;i++)new Worker(code,{eval:true});setTimeout(()=>{console.log("all 1 steps passed");process.exit(0)},d+200)' \$DUR > /tmp/out.\$SLOT.log 2>&1
   else
@@ -38,7 +54,7 @@ while true; do
   RC=\$?; E=\$(date +%s.%N)
   STEPS=\$(grep -oE 'all [0-9]+ steps passed' /tmp/out.\$SLOT.log | grep -oE '[0-9]+'); CRED=\$(grep -oE 'CREDENV=[0-9]+' /tmp/out.\$SLOT.log | head -1 | cut -d= -f2)
   FAIL=\$(grep -oE 'failed: [^ ]+' /tmp/out.\$SLOT.log | head -3 | tr '\n' ' ')
-  R="{\"job\":\"\$JOB\",\"shard\":\"\$SH\",\"host\":\"\$HOST\",\"slot\":\$SLOT,\"enq\":\$ENQ,\"start\":\$S,\"end\":\$E,\"rc\":\$RC,\"steps\":\"\$STEPS\",\"credenv\":\"\$CRED\",\"fail\":\"\$FAIL\"}"
+  R="{\"job\":\"\$JOB\",\"sha\":\"\$SHA\",\"shard\":\"\$SH\",\"host\":\"\$HOST\",\"slot\":\$SLOT,\"enq\":\$ENQ,\"start\":\$S,\"end\":\$E,\"rc\":\$RC,\"steps\":\"\$STEPS\",\"credenv\":\"\$CRED\",\"fail\":\"\$FAIL\"}"
   T=\$(tok)
   curl -s -X PUT -H "Authorization: Bearer \$T" -H "x-ms-version: 2021-08-06" -H "x-ms-blob-type: BlockBlob" -H "Content-Type: application/json" \
     --data "\$R" "https://\$SA.blob.core.windows.net/results/\$JOB/\${SH/\//of}.json" >/dev/null
