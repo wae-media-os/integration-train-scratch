@@ -11,6 +11,5 @@ az support in-subscription tickets create \
   --severity minimal --advanced-diagnostic-consent Yes \
   --contact-first-name Omar --contact-last-name Sherif --contact-method email --contact-email "$MAIL" \
   --contact-timezone "Egypt Standard Time" --contact-country EGY --contact-language en-us \
-  --quota-change-version "1.0" --quota-change-regions swedencentral \
-  --quota-change-payload '{"SKU":"DASv5 Series","NewLimit":750}' \
+  --quota-ticket-details '{"quota-change-request-version":"1.0","quota-change-requests":[{"region":"swedencentral","payload":"{\"SKU\":\"DASv5 Series\",\"NewLimit\":750}"}]}' \
   --query "{name:name,status:properties.status,id:properties.supportTicketId}" -o tsv 2>&1 | grep -v '^WARNING' | head -6 | cut -c1-300
