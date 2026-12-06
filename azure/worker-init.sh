@@ -6,7 +6,7 @@
 set -eux
 SA=__SA__; SHA=__SHA__; CID=__CLIENT_ID__; SLOTS=__SLOTS__; MAXIMG=6; CPUS=__CPUS__; QUEUE=__QUEUE__
 apt-get update -q && apt-get install -yq docker.io zstd jq curl
-systemctl start docker; for ip in 169.254.169.254 168.63.129.16; do iptables -I DOCKER-USER -d $ip -j DROP; done   # defense in depth (shards also run --network none)
+systemctl start docker; for r in "-d 169.254.169.254 -j DROP" "-d 168.63.129.16 -j DROP" "-d 168.63.129.16 -p udp --dport 53 -j ACCEPT" "-d 168.63.129.16 -p tcp --dport 53 -j ACCEPT"; do iptables -I DOCKER-USER $r; done   # no IMDS/wireserver, DNS allowed (shards also run --network none)
 curl -sL https://aka.ms/downloadazcopy-v10-linux | tar xz -C /tmp && cp /tmp/azcopy_linux_amd64_*/azcopy /usr/local/bin/
 T0=$(date +%s.%N)
 if [ "$SHA" = "synthetic" ]; then docker pull -q node:22-bookworm >/dev/null; docker tag node:22-bookworm wae-warm:synthetic
