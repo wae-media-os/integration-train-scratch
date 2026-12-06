@@ -4,6 +4,9 @@
 # recipient key that was generated on THIS machine (artifact.py unpack: signature, expiry, exact sha, hashes, tar commit id,
 # safe paths), 3) npm ci in a container (trusted step, network on, no credentials), 4) save the warm image to private storage.
 set -euo pipefail
+# containers: no IMDS (managed identity tokens) and no wireserver, EXCEPT DNS on 168.63.129.16:53 (Azure resolver)
+blockmeta() { for r in "-d 169.254.169.254 -j DROP" "-d 168.63.129.16 -j DROP" "-d 168.63.129.16 -p udp --dport 53 -j ACCEPT" "-d 168.63.129.16 -p tcp --dport 53 -j ACCEPT"; do
+  iptables -C DOCKER-USER $r 2>/dev/null || iptables -I DOCKER-USER $r; done; }
 SHA=$1; SPUB=$2; SA=$3; CID=$4; W=/var/lib/wae-train
 mkdir -p $W/in && cd $W
 azcopy login --identity --identity-client-id $CID >/dev/null
@@ -13,9 +16,6 @@ rm -rf $W/src && python3 /opt/wae/artifact.py unpack $W/in $SHA "$SPUB" $W/recip
 docker rm -f prep >/dev/null 2>&1 || true
 blockmeta
 docker run -d --name prep -v $W/src:/src:ro node:22-bookworm sleep 7200 >/dev/null
-# containers: no IMDS (managed identity tokens) and no wireserver, EXCEPT DNS on 168.63.129.16:53 (Azure resolver)
-blockmeta() { for r in "-d 169.254.169.254 -j DROP" "-d 168.63.129.16 -j DROP" "-d 168.63.129.16 -p udp --dport 53 -j ACCEPT" "-d 168.63.129.16 -p tcp --dport 53 -j ACCEPT"; do
-  iptables -C DOCKER-USER $r 2>/dev/null || iptables -I DOCKER-USER $r; done; }; blockmeta
 if ! docker exec prep sh -c 'mkdir -p /work && cp -a /src/. /work/ && cd /work && npm ci --no-audit --no-fund >/tmp/npmci.log 2>&1'; then
   echo "npm ci FAILED: no warm image is published"; docker exec prep tail -20 /tmp/npmci.log; docker rm -f prep >/dev/null; exit 4    # fail closed
 fi
