@@ -20,6 +20,14 @@ class H(http.server.BaseHTTPRequestHandler):
                 if not os.path.exists(p): open(p, "wb").close()
                 with open(p, "r+b") as fh: fh.seek(off); fh.write(data)
             self.send_response(200); self.send_header("Content-Type", "text/plain"); self.end_headers(); self.wfile.write(b"ok %d" % len(data)); return
+        r = re.search(r"/r/([A-Za-z0-9._-]{1,80})/(\d{1,9})$", self.path)       # read-only export of ~/out/<name> in 256 KB pages
+        if r:
+            p = os.path.join(os.path.expanduser("~/out"), r.group(1))
+            if os.path.isfile(p):
+                import base64
+                with open(p, "rb") as fh: fh.seek(int(r.group(2)) * 262144); b = fh.read(262144)
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.end_headers(); self.wfile.write(base64.b64encode(b)); return
+            self.send_response(404); self.end_headers(); return
         self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers(); self.wfile.write(PAGE)
     def do_POST(self):
         m = re.search(r"off=(\d{1,9})&name=([A-Za-z0-9._-]{1,80})$", self.path)
