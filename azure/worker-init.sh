@@ -4,7 +4,7 @@
 # from private blob storage with the managed identity, once per VM, cached (LRU, MAXIMG). Candidate step (network NONE,
 # empty env): run one test-chain shard of that SHA. __SHA__ only pre-warms one image at boot (optional).
 set -eux
-SA=__SA__; SHA=__SHA__; CID=__CLIENT_ID__; SLOTS=__SLOTS__; MAXIMG=6
+SA=__SA__; SHA=__SHA__; CID=__CLIENT_ID__; SLOTS=__SLOTS__; MAXIMG=6; CPUS=__CPUS__; QUEUE=__QUEUE__
 apt-get update -q && apt-get install -yq docker.io zstd jq curl
 systemctl start docker; for ip in 169.254.169.254 168.63.129.16; do iptables -I DOCKER-USER -d $ip -j DROP; done   # defense in depth (shards also run --network none)
 curl -sL https://aka.ms/downloadazcopy-v10-linux | tar xz -C /tmp && cp /tmp/azcopy_linux_amd64_*/azcopy /usr/local/bin/
@@ -19,7 +19,7 @@ mkdir -p /var/lib/wae-img; [ "$SHA" != synthetic ] && [ -n "$SHA" ] && touch /va
 READY=$(date +%s.%N); HOST=$(hostname)
 cat > /usr/local/bin/wae-worker.sh <<EOS
 #!/bin/bash
-SA=$SA; CID=$CID; HOST=$HOST; SLOT=\$1; MAXIMG=$MAXIMG
+SA=$SA; CID=$CID; HOST=$HOST; SLOT=\$1; MAXIMG=$MAXIMG; CPUS=$CPUS; QUEUE=$QUEUE
 ensure() {   # load wae-warm:<sha> once per VM; one loader at a time; evict least-recently-used beyond MAXIMG
   docker image inspect wae-warm:\$1 >/dev/null 2>&1 && { touch /var/lib/wae-img/\$1; return 0; }
   ( flock 9
@@ -31,7 +31,7 @@ ensure() {   # load wae-warm:<sha> once per VM; one loader at a time; evict leas
     exit \$rc ) 9>/var/lib/wae-img/.lock
 }
 tok() { curl -s -H Metadata:true "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/&client_id=\$CID" | jq -r .access_token; }
-Q="https://\$SA.queue.core.windows.net/jobs/messages"
+Q="https://\$SA.queue.core.windows.net/\$QUEUE/messages"
 while true; do
   T=\$(tok)
   X=\$(curl -s -H "Authorization: Bearer \$T" -H "x-ms-version: 2021-08-06" "\$Q?numofmessages=1&visibilitytimeout=2400")
@@ -49,7 +49,7 @@ while true; do
     node -e 'const n=env=>Object.keys(process.env).filter(k=>/token|secret|key|password/i.test(k)).length; console.log("CREDENV="+n());const {Worker}=require("worker_threads");const d=+process.argv[1]*1000;const code="const e=Date.now()+"+d+";let x=0;while(Date.now()<e){x+=Math.sqrt(x+1)}";for(let i=0;i<2;i++)new Worker(code,{eval:true});setTimeout(()=>{console.log("all 1 steps passed");process.exit(0)},d+200)' \$DUR > /tmp/out.\$SLOT.log 2>&1
   else
   CIB="ci/shard-\${SH%/*}of\${SH#*/}-main-\$(echo \$SHA | cut -c1-12)"      # the CI context Cloudflare gives a main shard (no secret)
-  docker run --rm --network none --cpus 2 --memory 7g --env-file /dev/null -e WAE_TEST_CHAIN_SHARD=\$SH -e WAE_TEST_CHAIN_CONCURRENCY=\$CONC -e WORKERS_CI_BRANCH=\$CIB -w /work wae-warm:\$SHA \
+  docker run --rm --network none --cpus \$CPUS --memory \$((CPUS * 7 / 2))g --env-file /dev/null -e WAE_TEST_CHAIN_SHARD=\$SH -e WAE_TEST_CHAIN_CONCURRENCY=\$CONC -e WORKERS_CI_BRANCH=\$CIB -w /work wae-warm:\$SHA \
     sh -c 'n=\$(env | grep -ciE "token|secret|key|password"); echo CREDENV=\$n; case "\$WAE_TEST_CHAIN_SHARD" in */9|*/1[0-6]) sed -i "s/export const MAX_SHARDS = 8;/export const MAX_SHARDS = 16;/" api/scripts/run-test-chain-pool.mjs;; esac; npm test' > /tmp/out.\$SLOT.log 2>&1
   fi
   RC=\$?; E=\$(date +%s.%N)
@@ -57,7 +57,7 @@ while true; do
   FAIL=\$(grep -oE 'failed: [^ ]+' /tmp/out.\$SLOT.log | head -3 | tr '\n' ' ')
   if [ "\$RC" != 0 ]; then T=\$(tok); tail -300 /tmp/out.\$SLOT.log | curl -s -o /dev/null -X PUT -H "Authorization: Bearer \$T" -H "x-ms-version: 2021-08-06" \
     -H "x-ms-blob-type: BlockBlob" -H "Content-Type: text/plain" --data-binary @- "https://\$SA.blob.core.windows.net/results/_logs/\$JOB.\${SH/\//of}.\$HOST.log"; fi   # keep failure evidence
-  R="{\"job\":\"\$JOB\",\"sha\":\"\$SHA\",\"shard\":\"\$SH\",\"host\":\"\$HOST\",\"slot\":\$SLOT,\"enq\":\$ENQ,\"start\":\$S,\"end\":\$E,\"rc\":\$RC,\"steps\":\"\$STEPS\",\"credenv\":\"\$CRED\",\"fail\":\"\$FAIL\"}"
+  R="{\"job\":\"\$JOB\",\"cpus\":\$CPUS,\"conc\":\$CONC,\"sha\":\"\$SHA\",\"shard\":\"\$SH\",\"host\":\"\$HOST\",\"slot\":\$SLOT,\"enq\":\$ENQ,\"start\":\$S,\"end\":\$E,\"rc\":\$RC,\"steps\":\"\$STEPS\",\"credenv\":\"\$CRED\",\"fail\":\"\$FAIL\"}"
   T=\$(tok)
   # durable, conditional create BEFORE the ACK: 201 = stored; 409 = an earlier delivery already stored it (duplicate, recorded);
   # anything else = keep the message (it becomes visible again and is retried)
