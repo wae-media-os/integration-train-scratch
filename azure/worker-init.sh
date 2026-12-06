@@ -55,6 +55,8 @@ while true; do
   RC=\$?; E=\$(date +%s.%N)
   STEPS=\$(grep -oE 'all [0-9]+ steps passed' /tmp/out.\$SLOT.log | grep -oE '[0-9]+'); CRED=\$(grep -oE 'CREDENV=[0-9]+' /tmp/out.\$SLOT.log | head -1 | cut -d= -f2)
   FAIL=\$(grep -oE 'failed: [^ ]+' /tmp/out.\$SLOT.log | head -3 | tr '\n' ' ')
+  if [ "\$RC" != 0 ]; then T=\$(tok); tail -300 /tmp/out.\$SLOT.log | curl -s -o /dev/null -X PUT -H "Authorization: Bearer \$T" -H "x-ms-version: 2021-08-06" \
+    -H "x-ms-blob-type: BlockBlob" -H "Content-Type: text/plain" --data-binary @- "https://\$SA.blob.core.windows.net/results/_logs/\$JOB.\${SH/\//of}.\$HOST.log"; fi   # keep failure evidence
   R="{\"job\":\"\$JOB\",\"sha\":\"\$SHA\",\"shard\":\"\$SH\",\"host\":\"\$HOST\",\"slot\":\$SLOT,\"enq\":\$ENQ,\"start\":\$S,\"end\":\$E,\"rc\":\$RC,\"steps\":\"\$STEPS\",\"credenv\":\"\$CRED\",\"fail\":\"\$FAIL\"}"
   T=\$(tok)
   # durable, conditional create BEFORE the ACK: 201 = stored; 409 = an earlier delivery already stored it (duplicate, recorded);
